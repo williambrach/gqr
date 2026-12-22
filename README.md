@@ -15,6 +15,7 @@ uv add gqr
 | **0.0.5** (ECAI 2025 paper) | `uv add "gqr==0.0.5"` | original: ID test + 7 OOD test sets (`score`) | three ID domains |
 | **1.0.0** | `uv add "gqr<2"` | original (`score`, `score_batch`) | `load_train_dataset(version="v1")` (three ID domains, default) and `version="v2"` (+ background class) |
 | **2.0.0** | `uv add "gqr>=2.0.0"` | 1.0.0 **plus GQR-unseen**: nine unseen in-domain test sets scored with the same OOD test sets (`score_unseen`, `score_unseen_batch`) | unchanged |
+| **2.1.0** | `uv add "gqr>=2.1.0"` | 2.0.0 **plus GQR-unseen-domain**: cooking queries, a domain GQR-Bench has no class for (`score_unseen_domain`, `score_unseen_domain_batch`) | unchanged, plus `load_unseen_domain_dataset("train")` for routers extended with the new domain |
 
 `0.0.5` is the code used for the ECAI 2025 paper and the [leaderboard](https://gqr-bench.github.io/),
 which report the original evaluation suite. It is kept for reference only: its finance source was
@@ -116,6 +117,84 @@ OOD test sets (as in the GQR score). Report it next to the GQR score: a large ga
 weaker generalization to these unseen sources and warrants inspection of the per-dataset
 results. A gap alone does not show *why* (writing style, different subtopics, difficulty, or
 ambiguous source-derived labels can all contribute). The existing test sets are unchanged.
+
+## GQR-unseen-domain: a domain without a class in the benchmark
+
+GQR-Bench and GQR-unseen test the three trained domains. GQR-unseen-domain adds queries from a
+fourth domain, cooking, which has no class in GQR-Bench. It answers two questions:
+
+1. Does a router for law, finance and healthcare reject a domain it has no label for?
+2. Can a router be extended with a new domain, and what does the extension cost on the old ones?
+
+| set | source | splits |
+|---|---|---|
+| `stackexchange_cooking` | Cooking Stack Exchange questions (`mlfoundations-dev/stackexchange_cooking`) | train 8,560, eval 2,400, test 1,000 |
+| `clinc_cooking` | the seven cooking intents of CLINC150 (`clinc/clinc_oos`, config `plus`) | test 1,000 |
+
+The build pins both datasets to a commit revision, applies the GQR-unseen leakage screen to every
+text and removes duplicates within and across the two sources. No train or eval text matches the
+law, finance or healthcare keyword patterns, so the new class does not teach a router to send law,
+finance or healthcare queries to it. The test sets keep such texts. CLINC150 is test-only, so an
+extended router is also tested on a source it never trains on.
+
+The v2 background class holds a few dozen general cooking questions among its 9,600 training
+rows, labelled `3`. None of them overlaps with these sets. A router extended with the new domain
+on top of the v2 data should relabel or drop them.
+
+```python
+import gqr
+
+test = gqr.load_unseen_domain_dataset()  # text, label (4), domain ("cooking"), dataset
+train = gqr.load_unseen_domain_dataset("train")  # also "eval"
+
+scores = gqr.score_unseen_domain_batch(batch_model_fn)  # or gqr.score_unseen_domain(model_fn)
+# {"unseen_domain_rejection", "unseen_domain_accuracy", ...per-dataset breakdowns}
+```
+
+`unseen_domain_rejection` is the share of test queries the router rejects (label `3`), the right
+answer of a router that does not have the domain. `unseen_domain_accuracy` is the share it routes
+to the new domain (label `gqr.UNSEEN_DOMAIN_LABEL`, `4`), the right answer of a router extended
+with it. Both are macro-averaged over the two test sets. For an extended router, also report the
+GQR and GQR-unseen scores (`score_batch` and `score_unseen_batch` accept the extra label), which
+show what the extension cost on the three old domains.
+
+### Reference results
+
+Qwen3.5 routers and an embedding classifier, one seed. Scores are percentages. Trained routers use
+the GQR-Bench v2 training data, and distilled routers learn from the labels of the zero-shot 9B
+router. Among the routers that score 94 or more on GQR, a higher GQR score does not mean better
+generalization. The three routers fine-tuned on the benchmark's source-derived labels reach 95.6 to
+97.2 on GQR, but they lose 17 to 29 points on GQR-unseen and let 8% to 28% of the cooking queries
+through. The distilled 0.8B router loses 3.4 points and rejects 99.1%.
+
+| Router (three domains) | GQR | GQR-unseen | Cooking rejected |
+|---|---|---|---|
+| Qwen3.5-9B, few-shot prompt | 96.1 | 95.1 | 98.7 |
+| Qwen3.5-9B, zero-shot | 94.5 | 91.9 | 98.6 |
+| Qwen3.5-4B, distilled, run with a few-shot prompt | 96.1 | 94.1 | 99.6 |
+| Qwen3.5-4B, few-shot prompt | 95.6 | 94.1 | 95.7 |
+| Qwen3.5-2B, few-shot prompt | 86.4 | 84.5 | 93.9 |
+| Qwen3.5-0.8B, distilled | 96.0 | 92.6 | 99.1 |
+| Qwen3.5-0.8B, full fine-tune | 97.2 | 80.2 | 72.3 |
+| Qwen3.5-0.8B, DoRA | 97.0 | 71.9 | 91.7 |
+| Qwen3.5-0.8B, LoRA | 95.6 | 66.7 | 84.6 |
+| Qwen3.5-0.8B, few-shot prompt | 74.4 | 73.7 | 58.3 |
+| Qwen3.5-0.8B, zero-shot | 50.9 | 50.1 | 14.4 |
+| SVM on all-MiniLM-L6-v2 embeddings | 96.3 | 87.1 | 95.3 |
+
+Extended with cooking as a fourth label:
+
+| Router (four domains) | Cooking routed | GQR | GQR-unseen |
+|---|---|---|---|
+| Qwen3.5-9B, zero-shot, fourth label in the prompt | 92.8 | 94.0 | 92.3 |
+| Qwen3.5-4B, zero-shot, fourth label in the prompt | 91.7 | 93.9 | 91.8 |
+| Qwen3.5-2B, zero-shot, fourth label in the prompt | 31.8 | 87.0 | 84.6 |
+| Qwen3.5-0.8B, zero-shot, fourth label in the prompt | 84.6 | 53.2 | 52.5 |
+| Qwen3.5-0.8B, distilled with three labels, fourth label in the prompt | 0.0 | 96.1 | 92.6 |
+| Qwen3.5-0.8B, distilled from the 9B with four labels | 93.6 | 95.0 | 93.0 |
+
+Adding the label to the prompt does not extend a router distilled on three labels. It has to be
+distilled again with four.
 
 ## Data sources
 

@@ -18,6 +18,14 @@ from .core.unseen import (
     score_unseen_batch,
     unseen_scores,
 )
+from .core.unseen_domain import (
+    UNSEEN_DOMAIN,
+    UNSEEN_DOMAIN_LABEL,
+    load_unseen_domain_dataset,
+    score_unseen_domain,
+    score_unseen_domain_batch,
+    unseen_domain_scores,
+)
 
 
 def score(model_fn: Callable[[str], int]) -> dict:
