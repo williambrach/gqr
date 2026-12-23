@@ -25,9 +25,9 @@ from gqr.core.unseen_domain import (
 
 
 def test_sources_are_pinned_and_new_to_the_benchmark() -> None:
-    assert all(len(revision) == 40 for _, revision in SOURCES.values())
-    benchmark_repos = {repo for _, repo, *_ in UNSEEN_ID_SETS.values()}
-    assert not benchmark_repos & {repo for repo, _ in SOURCES.values()}
+    assert all(len(revision) == 40 for repo, revision in SOURCES.values())
+    benchmark_repos = {source[1] for source in UNSEEN_ID_SETS.values()}
+    assert not benchmark_repos & {repo for repo, revision in SOURCES.values()}
     assert len(CLINC_INTENTS) == 7
 
 
