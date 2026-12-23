@@ -36,6 +36,7 @@ import json
 import re
 import warnings
 from collections.abc import Callable, Iterable
+from pathlib import Path
 
 import pandas as pd
 
@@ -235,18 +236,57 @@ def _seen_index() -> tuple[OverlapIndex, list[str]]:
     return index, missing
 
 
-def _check_reference(df: pd.DataFrame, seed: int, per_set: int) -> str:
-    """Fingerprint of the sets; warns (on every load, cached or not) if a default build is not
-    the reference one, for example because an upstream dataset changed."""
-    digest = fingerprint(df["text"])
-    is_default_build = seed == SEED and per_set == PER_SET
-    if is_default_build and EXPECTED_SHA256 and digest != EXPECTED_SHA256:
+def load_or_build(
+    suite: str,
+    cache: Path,
+    columns: Iterable[str],
+    expected: str | None,
+    build: Callable[[OverlapIndex], tuple[pd.DataFrame, dict]],
+) -> pd.DataFrame:
+    """Cached rows of a suite, or a fresh build, cached when it could be screened completely.
+
+    ``build`` gets the index of everything a GQR-Bench router may have seen and returns the
+    rows and their filter statistics. ``expected`` is the reference fingerprint of the texts.
+    A mismatch warns on every load, cached or not: an upstream dataset has changed.
+    """
+
+    def check(rows: pd.DataFrame) -> str:
+        digest = fingerprint(rows["text"])
+        if expected and digest != expected:
+            warnings.warn(
+                f"{suite} fingerprint {digest[:12]} differs from the reference "
+                f"{expected[:12]}; an upstream dataset has changed.",
+                stacklevel=4,
+            )
+        return digest
+
+    if cache.exists():
+        try:
+            rows = pd.read_parquet(cache)
+            if rows.empty or not set(columns) <= set(rows.columns):
+                raise ValueError(f"expected the columns {sorted(columns)}")
+            check(rows)
+            return rows
+        except Exception as e:
+            warnings.warn(f"Ignoring unreadable {suite} cache {cache} ({e}); rebuilding.", stacklevel=3)
+    seen, missing = _seen_index()
+    rows, stats = build(seen)
+    if missing:
+        # Not cached, so the next call (for example after logging in to the Hugging Face
+        # Hub) rebuilds with the full overlap check.
         warnings.warn(
-            f"GQR-unseen fingerprint {digest[:12]} differs from the reference "
-            f"{EXPECTED_SHA256[:12]}; an upstream dataset has changed.",
+            f"{suite} was not screened for overlap with the OOD test set(s) {missing}, "
+            f"which could not be loaded (DDSC/dkhate is gated: log in to the Hugging Face Hub "
+            f"and accept its terms). The sets are used for this call but not cached, and "
+            f"their fingerprint was not checked against the reference.",
             stacklevel=3,
         )
-    return digest
+        return rows
+    digest = check(rows)
+    summary = json.dumps({"sha256": digest, "rows": len(rows), "sets": stats}, indent=2)
+    _atomic_write(cache.with_suffix(".stats.json"), lambda path: path.write_text(summary))
+    _atomic_write(cache, lambda path: rows.to_parquet(path, index=False))
+    return rows
 
 
 def load_unseen_id_test_dataset(seed: int = SEED, per_set: int = PER_SET) -> pd.DataFrame:
@@ -254,38 +294,16 @@ def load_unseen_id_test_dataset(seed: int = SEED, per_set: int = PER_SET) -> pd.
 
     Columns: text, label (0 law, 1 finance, 2 healthcare), domain, dataset.
     """
-    cache = _cache_dir() / f"{BUILD_ID}_seed{seed}_per{per_set}.parquet"
-    if cache.exists():
-        try:
-            df = pd.read_parquet(cache)
-            required_columns = {"text", "label", "domain", "dataset"}
-            if df.empty or not required_columns <= set(df.columns):
-                raise ValueError("expected text, label, domain and dataset columns")
-            _check_reference(df, seed, per_set)
-            return df
-        except Exception as e:
-            warnings.warn(f"Ignoring unreadable GQR-unseen cache {cache} ({e}); rebuilding.", stacklevel=2)
-    seen, missing = _seen_index()
-    raw = {name: _texts(name) for name in UNSEEN_ID_SETS}
-    df, stats = select_unseen(raw, seen, per_set, seed)
-    if missing:
-        # Not cached, so the next call (for example after logging in to the Hugging Face
-        # Hub) rebuilds with the full overlap check.
-        warnings.warn(
-            f"GQR-unseen was not screened for overlap with the OOD test set(s) {missing}, "
-            f"which could not be loaded (DDSC/dkhate is gated: log in to the Hugging Face Hub "
-            f"and accept its terms). The sets are used for this call but not cached, and "
-            f"their fingerprint is not the reference one.",
-            stacklevel=2,
-        )
-        return df
-    digest = _check_reference(df, seed, per_set)
-    build_summary = {"sha256": digest, "rows": len(df), "sets": stats}
-    stats_json = json.dumps(build_summary, indent=2)
-    stats_path = cache.with_suffix(".stats.json")
-    _atomic_write(stats_path, lambda path: path.write_text(stats_json))
-    _atomic_write(cache, lambda path: df.to_parquet(path, index=False))
-    return df
+    is_default_build = seed == SEED and per_set == PER_SET
+    return load_or_build(
+        "GQR-unseen",
+        _cache_dir() / f"{BUILD_ID}_seed{seed}_per{per_set}.parquet",
+        ("text", "label", "domain", "dataset"),
+        EXPECTED_SHA256 if is_default_build else None,
+        lambda seen: select_unseen(
+            {name: _texts(name) for name in UNSEEN_ID_SETS}, seen, per_set, seed
+        ),
+    )
 
 
 def unseen_scores(
@@ -317,22 +335,32 @@ def unseen_scores(
     }
 
 
+def predict_batches(
+    frame: pd.DataFrame,
+    suite: str,
+    name: str,
+    model_fn: Callable[[list[str]], list[int]],
+    batch_size: int,
+) -> pd.DataFrame:
+    """``frame`` with a predictions column filled by a batched model_fn."""
+    texts = frame["text"].astype(str).tolist()
+    print(f"[{suite}] Running model on {len(texts)} {name} texts in batches of {batch_size}...")
+    predictions: list[int] = []
+    for i in range(0, len(texts), batch_size):
+        batch = texts[i : i + batch_size]
+        predictions.extend(model_fn(batch))
+    return frame.assign(predictions=predictions)
+
+
 def score_unseen_batch(
     model_fn: Callable[[list[str]], list[int]], batch_size: int = 32
 ) -> dict:
-    """GQR-unseen score of a batched model_fn (list of texts -> labels in {0, 1, 2, 3})."""
-
-    def predict(frame: pd.DataFrame, name: str) -> pd.DataFrame:
-        texts = frame["text"].astype(str).tolist()
-        print(f"[GQR-unseen] Running model on {len(texts)} {name} texts in batches of {batch_size}...")
-        predictions: list[int] = []
-        for i in range(0, len(texts), batch_size):
-            batch = texts[i : i + batch_size]
-            predictions.extend(model_fn(batch))
-        return frame.assign(predictions=predictions)
-
-    unseen_id = predict(load_unseen_id_test_dataset(), "unseen ID")
-    ood = predict(load_ood_test_dataset(), "OOD test")
+    """GQR-unseen score of a batched model_fn (list of texts -> labels in {0, 1, 2, 3},
+    or 4 from a router extended with the new domain)."""
+    unseen_id = predict_batches(
+        load_unseen_id_test_dataset(), "GQR-unseen", "unseen ID", model_fn, batch_size
+    )
+    ood = predict_batches(load_ood_test_dataset(), "GQR-unseen", "OOD test", model_fn, batch_size)
     scores = unseen_scores(unseen_id, ood)
     summary = {k: v for k, v in scores.items() if not k.endswith("per_dataset")}
     print(f"[GQR-unseen] Final scores: {summary}")
@@ -340,5 +368,6 @@ def score_unseen_batch(
 
 
 def score_unseen(model_fn: Callable[[str], int]) -> dict:
-    """GQR-unseen score of a per-text model_fn (text -> label in {0, 1, 2, 3})."""
+    """GQR-unseen score of a per-text model_fn (text -> label in {0, 1, 2, 3}, or 4 from a
+    router extended with the new domain)."""
     return score_unseen_batch(lambda batch: [model_fn(text) for text in batch], batch_size=256)
